@@ -23,9 +23,9 @@ class SyncService : Service() {
         var lastValue: String = "Nincs adat"
         private var lastTimestamp: Long = 0L
         private const val CHANNEL_ID = "SibBridgeChannel"
-        private const val LOGIN_URL = "https://cgm.sibionics.io/center/app/user/login"
         private const val DEFAULT_REGION = "https://cgm-ce.sisensing.com"
-        private const val SIB_AGENT = "COMPANION&01.00.03.00&android&android 17&samsung SM-S938B"
+        private const val COMPANION_AGENT = "COMPANION&01.00.03.00&android&android 17&samsung SM-S938B"
+        private const val GS3_AGENT = "SIBIONICSGS3&01.13.01.00&android&android 17&samsung SM-S938B"
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -51,18 +51,9 @@ class SyncService : Service() {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    private fun loginAndGetToken(): Boolean {
-        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
-        val email = prefs.getString("user_email", "") ?: ""
-        val password = prefs.getString("user_password", "") ?: ""
-
-        if (email.isEmpty() || password.isEmpty()) {
-            lastStatus = "Hiányzó e-mail vagy jelszó!"
-            return false
-        }
-
-        try {
-            val url = URL(LOGIN_URL)
+    private fun tryLogin(loginUrl: String, agent: String, email: String, password: String): Pair<String, String>? {
+        return try {
+            val url = URL(loginUrl)
             val payload = JSONObject().apply {
                 put("code", JSONObject.NULL)
                 put("email", email)
@@ -76,7 +67,7 @@ class SyncService : Service() {
                 connectTimeout = 15000
                 readTimeout = 15000
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("sib-agent", SIB_AGENT)
+                setRequestProperty("sib-agent", agent)
                 setRequestProperty("lang", "hu_HU")
                 setRequestProperty("timezone", "Europe/Budapest")
             }
@@ -97,22 +88,41 @@ class SyncService : Service() {
                     val data = json.optJSONObject("data")
                     val token = data?.optString("access_token", "") ?: ""
                     val region = data?.optString("regionDomain", DEFAULT_REGION) ?: DEFAULT_REGION
-
                     if (token.isNotEmpty()) {
-                        prefs.edit()
-                            .putString("auth_token", token)
-                            .putString("region_domain", region)
-                            .apply()
-                        lastStatus = "Sikeres bejelentkezés!"
-                        return true
+                        return Pair(token, region)
                     }
                 }
                 lastStatus = "Belépési hiba: ${json.optString("msg", responseText.take(100))}"
-            } else {
-                lastStatus = "Login HTTP Hiba: $code"
             }
+            null
         } catch (e: Exception) {
             lastStatus = "Login hálózati hiba: ${e.message}"
+            null
+        }
+    }
+
+    private fun loginAndGetToken(): Boolean {
+        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
+        val email = prefs.getString("user_email", "") ?: ""
+        val password = prefs.getString("user_password", "") ?: ""
+
+        if (email.isEmpty() || password.isEmpty()) {
+            lastStatus = "Hiányzó e-mail vagy jelszó!"
+            return false
+        }
+
+        // 1. Próbálkozás: Companion (Follow) saját login végpont
+        val result = tryLogin("https://cgm.sibionics.io/companion/app/user/login", COMPANION_AGENT, email, password)
+            // 2. Próbálkozás: Központi login végpont GS3 agenttel
+            ?: tryLogin("https://cgm.sibionics.io/center/app/user/login", GS3_AGENT, email, password)
+
+        if (result != null) {
+            prefs.edit()
+                .putString("auth_token", result.first)
+                .putString("region_domain", result.second)
+                .apply()
+            lastStatus = "Sikeres bejelentkezés!"
+            return true
         }
         return false
     }
@@ -134,7 +144,7 @@ class SyncService : Service() {
                 connectTimeout = 15000
                 readTimeout = 15000
                 setRequestProperty("authorization", token)
-                setRequestProperty("sib-agent", SIB_AGENT)
+                setRequestProperty("sib-agent", COMPANION_AGENT)
                 setRequestProperty("lang", "hu_HU")
                 setRequestProperty("timezone", "Europe/Budapest")
             }
@@ -147,7 +157,6 @@ class SyncService : Service() {
                 val root = JSONObject(response)
                 val apiCode = root.optInt("code", 200)
 
-                // Ha lejárt a token (602 / 401), automatikusan újrajelentkezik egyszer
                 if ((apiCode == 602 || apiCode == 401) && !isRetry) {
                     prefs.edit().remove("auth_token").apply()
                     if (loginAndGetToken()) {
@@ -184,10 +193,9 @@ class SyncService : Service() {
                 return
             }
 
-            // Kezeli a "v" és az "rv" kulcsot is
             val valStr = if (glucoseObj.has("v")) glucoseObj.optString("v", "") else glucoseObj.optString("rv", "")
             val timeStr = glucoseObj.optString("t", "")
-            val trendCode = if (glucoseObj.has("s")) glucoseObj.optInt("s", 1) else glucoseObj.optInt("rs", 1)
+            val trendCode = if (glucoseObj.has("s")) glucoseObj.optInt("s", 0) else glucoseObj.optInt("rs", 0)
 
             val mmol = valStr.toDoubleOrNull()
             if (mmol == null) {
@@ -240,7 +248,7 @@ class SyncService : Service() {
 
     private fun sendToXdrip(mgdl: Double, timestamp: Long, trendCode: Int) {
         val slopeName = when (trendCode) {
-            1 -> "Flat"
+            0, 1 -> "Flat"
             2 -> "FortyFiveUp"
             3 -> "SingleUp"
             4 -> "DoubleUp"
