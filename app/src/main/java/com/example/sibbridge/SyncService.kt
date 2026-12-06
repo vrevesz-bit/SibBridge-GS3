@@ -1,0 +1,295 @@
+package com.example.sibbridge
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+
+class SyncService : Service() {
+
+    companion object {
+        var lastStatus: String = "Várakozás..."
+        var lastValue: String = "Nincs adat"
+        private var lastTimestamp: Long = 0L
+        private const val CHANNEL_ID = "SibBridgeChannel"
+        private const val LOGIN_URL = "https://cgm.sibionics.io/center/app/user/login"
+        private const val DEFAULT_REGION = "https://cgm-ce.sisensing.com"
+        private const val SIB_AGENT = "COMPANION&01.00.03.00&android&android 17&samsung SM-S938B"
+    }
+
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        startForeground(1, buildNotification("SibBridge fut a háttérben..."))
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        scope.launch {
+            while (isActive) {
+                fetchGlucoseData()
+                delay(60_000L) // GS3 percenkénti frissítés
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun md5(input: String): String {
+        val bytes = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun loginAndGetToken(): Boolean {
+        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
+        val email = prefs.getString("user_email", "") ?: ""
+        val password = prefs.getString("user_password", "") ?: ""
+
+        if (email.isEmpty() || password.isEmpty()) {
+            lastStatus = "Hiányzó e-mail vagy jelszó!"
+            return false
+        }
+
+        try {
+            val url = URL(LOGIN_URL)
+            val payload = JSONObject().apply {
+                put("code", JSONObject.NULL)
+                put("email", email)
+                put("loginType", 0)
+                put("password", md5(password))
+            }.toString()
+
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 15000
+                readTimeout = 15000
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("sib-agent", SIB_AGENT)
+                setRequestProperty("lang", "hu_HU")
+                setRequestProperty("timezone", "Europe/Budapest")
+            }
+
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+            val code = conn.responseCode
+            val responseText = if (code == 200) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+            }
+            conn.disconnect()
+
+            if (code == 200) {
+                val json = JSONObject(responseText)
+                if (json.optInt("code") == 200 && json.optBoolean("success")) {
+                    val data = json.optJSONObject("data")
+                    val token = data?.optString("access_token", "") ?: ""
+                    val region = data?.optString("regionDomain", DEFAULT_REGION) ?: DEFAULT_REGION
+
+                    if (token.isNotEmpty()) {
+                        prefs.edit()
+                            .putString("auth_token", token)
+                            .putString("region_domain", region)
+                            .apply()
+                        lastStatus = "Sikeres bejelentkezés!"
+                        return true
+                    }
+                }
+                lastStatus = "Belépési hiba: ${json.optString("msg", responseText.take(100))}"
+            } else {
+                lastStatus = "Login HTTP Hiba: $code"
+            }
+        } catch (e: Exception) {
+            lastStatus = "Login hálózati hiba: ${e.message}"
+        }
+        return false
+    }
+
+    private fun fetchGlucoseData(isRetry: Boolean = false) {
+        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
+        var token = prefs.getString("auth_token", "") ?: ""
+        val regionDomain = prefs.getString("region_domain", DEFAULT_REGION) ?: DEFAULT_REGION
+
+        if (token.isEmpty()) {
+            if (!loginAndGetToken()) return
+            token = prefs.getString("auth_token", "") ?: ""
+        }
+
+        try {
+            val url = URL("$regionDomain/companion/share/todoList")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15000
+                readTimeout = 15000
+                setRequestProperty("authorization", token)
+                setRequestProperty("sib-agent", SIB_AGENT)
+                setRequestProperty("lang", "hu_HU")
+                setRequestProperty("timezone", "Europe/Budapest")
+            }
+
+            val code = conn.responseCode
+            if (code == 200) {
+                val response = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+
+                val root = JSONObject(response)
+                val apiCode = root.optInt("code", 200)
+
+                // Ha lejárt a token (602 / 401), automatikusan újrajelentkezik egyszer
+                if ((apiCode == 602 || apiCode == 401) && !isRetry) {
+                    prefs.edit().remove("auth_token").apply()
+                    if (loginAndGetToken()) {
+                        fetchGlucoseData(isRetry = true)
+                    }
+                    return
+                }
+
+                parseAndSend(response)
+            } else {
+                conn.disconnect()
+                if ((code == 401 || code == 602) && !isRetry) {
+                    prefs.edit().remove("auth_token").apply()
+                    if (loginAndGetToken()) {
+                        fetchGlucoseData(isRetry = true)
+                    }
+                } else {
+                    lastStatus = "HTTP Hiba: $code"
+                }
+            }
+        } catch (e: Exception) {
+            lastStatus = "Hálózati hiba: ${e.message}"
+        }
+    }
+
+    private fun parseAndSend(jsonStr: String) {
+        try {
+            val root = JSONObject(jsonStr)
+            val glucoseObj = findGlucoseObject(root)
+
+            if (glucoseObj == null) {
+                val preview = jsonStr.take(180)
+                lastStatus = "Nem található szenzoradat. Válasz: $preview"
+                return
+            }
+
+            // Kezeli a "v" és az "rv" kulcsot is
+            val valStr = if (glucoseObj.has("v")) glucoseObj.optString("v", "") else glucoseObj.optString("rv", "")
+            val timeStr = glucoseObj.optString("t", "")
+            val trendCode = if (glucoseObj.has("s")) glucoseObj.optInt("s", 1) else glucoseObj.optInt("rs", 1)
+
+            val mmol = valStr.toDoubleOrNull()
+            if (mmol == null) {
+                lastStatus = "Hibás érték formátum: $valStr"
+                return
+            }
+
+            val timestamp = timeStr.toLongOrNull() ?: System.currentTimeMillis()
+            val mgdl = mmol * 18.0182
+
+            lastValue = "$mmol mmol/L (${mgdl.toInt()} mg/dL)"
+            lastStatus = "Sikeres lekérés (HTTP 200)"
+
+            updateNotification("Vércukor: $mmol mmol/L")
+
+            if (timestamp > lastTimestamp) {
+                sendToXdrip(mgdl, timestamp, trendCode)
+                lastTimestamp = timestamp
+            }
+        } catch (e: Exception) {
+            lastStatus = "JSON hiba: ${e.message}\nNyers: ${jsonStr.take(120)}"
+        }
+    }
+
+    private fun findGlucoseObject(node: Any?): JSONObject? {
+        when (node) {
+            is JSONObject -> {
+                if (node.has("deviceGlucose") && !node.isNull("deviceGlucose")) {
+                    val obj = node.optJSONObject("deviceGlucose")
+                    if (obj != null && (obj.has("v") || obj.has("rv"))) return obj
+                }
+                if ((node.has("v") || node.has("rv")) && node.has("t")) {
+                    return node
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val found = findGlucoseObject(node.opt(keys.next()))
+                    if (found != null) return found
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    val found = findGlucoseObject(node.opt(i))
+                    if (found != null) return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun sendToXdrip(mgdl: Double, timestamp: Long, trendCode: Int) {
+        val slopeName = when (trendCode) {
+            1 -> "Flat"
+            2 -> "FortyFiveUp"
+            3 -> "SingleUp"
+            4 -> "DoubleUp"
+            5 -> "FortyFiveDown"
+            6 -> "SingleDown"
+            7 -> "DoubleDown"
+            else -> "Flat"
+        }
+
+        val intent = Intent("com.eveningoutpost.dexdrip.BgEstimate").apply {
+            putExtra("com.eveningoutpost.dexdrip.Extras.BgEstimate", mgdl)
+            putExtra("com.eveningoutpost.dexdrip.Extras.Time", timestamp)
+            putExtra("com.eveningoutpost.dexdrip.Extras.BgSlope", 0.0)
+            putExtra("com.eveningoutpost.dexdrip.Extras.BgSlopeName", slopeName)
+            setPackage("com.eveningoutpost.dexdrip")
+        }
+        sendBroadcast(intent)
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "SibBridge Szinkronizálás",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("SibBridge")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateNotification(text: String) {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(1, buildNotification(text))
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
