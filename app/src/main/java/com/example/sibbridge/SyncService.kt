@@ -23,9 +23,9 @@ class SyncService : Service() {
         var lastValue: String = "Nincs adat"
         private var lastTimestamp: Long = 0L
         private const val CHANNEL_ID = "SibBridgeChannel"
+        private const val LOGIN_URL = "https://cgm.sibionics.io/center/app/companion/user/login"
         private const val DEFAULT_REGION = "https://cgm-ce.sisensing.com"
         private const val COMPANION_AGENT = "COMPANION&01.00.03.00&android&android 17&samsung SM-S938B"
-        private const val GS3_AGENT = "SIBIONICSGS3&01.13.01.00&android&android 17&samsung SM-S938B"
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -51,11 +51,19 @@ class SyncService : Service() {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    private fun tryLogin(loginUrl: String, agent: String, email: String, password: String): Pair<String, String>? {
-        return try {
-            val url = URL(loginUrl)
+    private fun loginAndGetToken(): Boolean {
+        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
+        val email = prefs.getString("user_email", "") ?: ""
+        val password = prefs.getString("user_password", "") ?: ""
+
+        if (email.isEmpty() || password.isEmpty()) {
+            lastStatus = "Hiányzó e-mail vagy jelszó!"
+            return false
+        }
+
+        try {
+            val url = URL(LOGIN_URL)
             val payload = JSONObject().apply {
-                put("code", JSONObject.NULL)
                 put("email", email)
                 put("loginType", 0)
                 put("password", md5(password))
@@ -67,7 +75,7 @@ class SyncService : Service() {
                 connectTimeout = 15000
                 readTimeout = 15000
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                setRequestProperty("sib-agent", agent)
+                setRequestProperty("sib-agent", COMPANION_AGENT)
                 setRequestProperty("lang", "hu_HU")
                 setRequestProperty("timezone", "Europe/Budapest")
             }
@@ -88,41 +96,22 @@ class SyncService : Service() {
                     val data = json.optJSONObject("data")
                     val token = data?.optString("access_token", "") ?: ""
                     val region = data?.optString("regionDomain", DEFAULT_REGION) ?: DEFAULT_REGION
+
                     if (token.isNotEmpty()) {
-                        return Pair(token, region)
+                        prefs.edit()
+                            .putString("auth_token", token)
+                            .putString("region_domain", region)
+                            .apply()
+                        lastStatus = "Sikeres bejelentkezés!"
+                        return true
                     }
                 }
                 lastStatus = "Belépési hiba: ${json.optString("msg", responseText.take(100))}"
+            } else {
+                lastStatus = "Login HTTP Hiba: $code"
             }
-            null
         } catch (e: Exception) {
             lastStatus = "Login hálózati hiba: ${e.message}"
-            null
-        }
-    }
-
-    private fun loginAndGetToken(): Boolean {
-        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
-        val email = prefs.getString("user_email", "") ?: ""
-        val password = prefs.getString("user_password", "") ?: ""
-
-        if (email.isEmpty() || password.isEmpty()) {
-            lastStatus = "Hiányzó e-mail vagy jelszó!"
-            return false
-        }
-
-        // 1. Próbálkozás: Companion (Follow) saját login végpont
-        val result = tryLogin("https://cgm.sibionics.io/companion/app/user/login", COMPANION_AGENT, email, password)
-            // 2. Próbálkozás: Központi login végpont GS3 agenttel
-            ?: tryLogin("https://cgm.sibionics.io/center/app/user/login", GS3_AGENT, email, password)
-
-        if (result != null) {
-            prefs.edit()
-                .putString("auth_token", result.first)
-                .putString("region_domain", result.second)
-                .apply()
-            lastStatus = "Sikeres bejelentkezés!"
-            return true
         }
         return false
     }
