@@ -12,9 +12,17 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URL
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 class SyncService : Service() {
 
@@ -22,6 +30,8 @@ class SyncService : Service() {
         var lastStatus: String = "Várakozás..."
         var lastValue: String = "Nincs adat"
         private var lastTimestamp: Long = 0L
+        private var latestMgdl: Int = 0
+        private var latestDirection: String = "Flat"
         private const val CHANNEL_ID = "SibBridgeChannel"
         private const val LOGIN_URL = "https://cgm.sibionics.io/center/app/companion/user/login"
         private const val DEFAULT_REGION = "https://cgm-ce.sisensing.com"
@@ -30,17 +40,20 @@ class SyncService : Service() {
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var shouldStop = false
+    private var serverSocket: ServerSocket? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         startForeground(1, buildNotification("Várakozás..."))
+        startLocalNightscoutServer()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         shouldStop = false
         lastTimestamp = 0L
         scope.coroutineContext.cancelChildren()
+        startLocalNightscoutServer()
         scope.launch {
             while (isActive && !shouldStop) {
                 fetchGlucoseData()
@@ -52,6 +65,73 @@ class SyncService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun startLocalNightscoutServer() {
+        if (serverSocket != null && !serverSocket!!.isClosed) return
+        scope.launch {
+            try {
+                serverSocket = ServerSocket(17580, 5, InetAddress.getByName("127.0.0.1"))
+                while (isActive && !shouldStop) {
+                    val client = serverSocket?.accept() ?: break
+                    launch {
+                        try {
+                            val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+                            val requestLine = reader.readLine() ?: ""
+                            while (true) {
+                                val line = reader.readLine()
+                                if (line.isNullOrEmpty()) break
+                            }
+
+                            val jsonBody = buildNightscoutJson(requestLine)
+                            val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
+                            val header = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: application/json; charset=utf-8\r\n" +
+                                    "Content-Length: ${bodyBytes.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+
+                            val out = client.getOutputStream()
+                            out.write(header.toByteArray(Charsets.UTF_8))
+                            out.write(bodyBytes)
+                            out.flush()
+                            client.close()
+                        } catch (_: Exception) {
+                            try { client.close() } catch (_: Exception) {}
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun buildNightscoutJson(requestLine: String): String {
+        if (requestLine.contains("/status")) {
+            return JSONObject().apply {
+                put("status", "ok")
+                put("name", "SibBridge")
+                put("version", "1.0.0")
+                put("apiEnabled", true)
+            }.toString()
+        }
+
+        val arr = JSONArray()
+        if (latestMgdl > 0 && lastTimestamp > 0L) {
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val entry = JSONObject().apply {
+                put("_id", "sib_$lastTimestamp")
+                put("type", "sgv")
+                put("sgv", latestMgdl)
+                put("direction", latestDirection)
+                put("date", lastTimestamp)
+                put("dateString", isoFormat.format(Date(lastTimestamp)))
+                put("device", "SibBridge-GS3")
+            }
+            arr.put(entry)
+        }
+        return arr.toString()
     }
 
     private fun sha256(input: String): String {
@@ -214,13 +294,24 @@ class SyncService : Service() {
             val timestamp = timeStr.toLongOrNull() ?: System.currentTimeMillis()
             val mgdl = mmol * 18.0182
 
-            lastValue = "$mmol mmol/L (${mgdl.toInt()} mg/dL)"
+            latestMgdl = mgdl.toInt()
+            latestDirection = when (trendCode) {
+                0, 1 -> "Flat"
+                2 -> "FortyFiveUp"
+                3 -> "SingleUp"
+                4 -> "DoubleUp"
+                5 -> "FortyFiveDown"
+                6 -> "SingleDown"
+                7 -> "DoubleDown"
+                else -> "Flat"
+            }
+
+            lastValue = "$mmol mmol/L (${latestMgdl} mg/dL)"
             lastStatus = "Sikeres lekérés (HTTP 200)"
 
             updateNotification("$mmol mmol/L")
 
             if (timestamp > lastTimestamp) {
-                sendToXdrip(mgdl, timestamp, trendCode)
                 lastTimestamp = timestamp
             }
         } catch (e: Exception) {
@@ -254,28 +345,6 @@ class SyncService : Service() {
         return null
     }
 
-    private fun sendToXdrip(mgdl: Double, timestamp: Long, trendCode: Int) {
-        val slopeName = when (trendCode) {
-            0, 1 -> "Flat"
-            2 -> "FortyFiveUp"
-            3 -> "SingleUp"
-            4 -> "DoubleUp"
-            5 -> "FortyFiveDown"
-            6 -> "SingleDown"
-            7 -> "DoubleDown"
-            else -> "Flat"
-        }
-
-        val intent = Intent("com.eveningoutpost.dexdrip.BgEstimate").apply {
-            putExtra("com.eveningoutpost.dexdrip.Extras.BgEstimate", mgdl)
-            putExtra("com.eveningoutpost.dexdrip.Extras.Time", timestamp)
-            putExtra("com.eveningoutpost.dexdrip.Extras.BgSlope", 0.0)
-            putExtra("com.eveningoutpost.dexdrip.Extras.BgSlopeName", slopeName)
-            setPackage("com.eveningoutpost.dexdrip")
-        }
-        sendBroadcast(intent)
-    }
-
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -304,6 +373,7 @@ class SyncService : Service() {
     }
 
     override fun onDestroy() {
+        try { serverSocket?.close() } catch (_: Exception) {}
         scope.cancel()
         super.onDestroy()
     }
