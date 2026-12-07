@@ -69,7 +69,6 @@ class SyncService : Service() {
             return false
         }
 
-        // Ha a felhasználó közvetlenül a PCAPdroidból kimásolt 64 karakteres SHA-256 hasht adta meg, azt használjuk
         val isPreHashed = password.length == 64 && password.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
         val passwordHash = if (isPreHashed) password.lowercase() else sha256(password)
 
@@ -118,7 +117,6 @@ class SyncService : Service() {
                         return true
                     }
                 }
-                // Belépési hiba esetén AZONNAL megáll, nem próbálkozik újra!
                 lastStatus = "Belépési hiba (1 próba után leállítva): ${json.optString("msg", responseText.take(100))}"
                 updateNotification("Belépési hiba – leállítva")
                 shouldStop = true
@@ -144,7 +142,10 @@ class SyncService : Service() {
         }
 
         try {
-            val url = URL("$regionDomain/companion/share/todoList")
+            val endDate = System.currentTimeMillis()
+            val startDate = endDate - 86_400_000L // Elmúlt 24 óra
+            val url = URL("$regionDomain/companion/share/list?startDate=$startDate&endDate=$endDate")
+
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 15000
