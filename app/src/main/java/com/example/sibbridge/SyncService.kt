@@ -34,11 +34,12 @@ class SyncService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForeground(1, buildNotification("SibBridge fut a háttérben..."))
+        startForeground(1, buildNotification("Várakozás..."))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         shouldStop = false
+        lastTimestamp = 0L
         scope.coroutineContext.cancelChildren()
         scope.launch {
             while (isActive && !shouldStop) {
@@ -118,11 +119,11 @@ class SyncService : Service() {
                     }
                 }
                 lastStatus = "Belépési hiba (1 próba után leállítva): ${json.optString("msg", responseText.take(100))}"
-                updateNotification("Belépési hiba – leállítva")
+                updateNotification("Belépési hiba")
                 shouldStop = true
             } else {
                 lastStatus = "Login HTTP Hiba: $code (Leállítva)"
-                updateNotification("HTTP hiba – leállítva")
+                updateNotification("HTTP hiba")
                 shouldStop = true
             }
         } catch (e: Exception) {
@@ -175,136 +176,4 @@ class SyncService : Service() {
                 parseAndSend(response)
             } else {
                 conn.disconnect()
-                if ((code == 401 || code == 602) && !isRetry) {
-                    prefs.edit().remove("auth_token").apply()
-                    if (loginAndGetToken()) {
-                        fetchGlucoseData(isRetry = true)
-                    }
-                } else {
-                    lastStatus = "HTTP Hiba: $code"
-                }
-            }
-        } catch (e: Exception) {
-            lastStatus = "Hálózati hiba: ${e.message}"
-        }
-    }
-
-    private fun parseAndSend(jsonStr: String) {
-        try {
-            val root = JSONObject(jsonStr)
-            val glucoseObj = findGlucoseObject(root)
-
-            if (glucoseObj == null) {
-                val preview = jsonStr.take(180)
-                lastStatus = "Nem található szenzoradat. Válasz: $preview"
-                return
-            }
-
-            val valStr = if (glucoseObj.has("v")) glucoseObj.optString("v", "") else glucoseObj.optString("rv", "")
-            val timeStr = glucoseObj.optString("t", "")
-            val trendCode = if (glucoseObj.has("s")) glucoseObj.optInt("s", 0) else glucoseObj.optInt("rs", 0)
-
-            val mmol = valStr.toDoubleOrNull()
-            if (mmol == null) {
-                lastStatus = "Hibás érték formátum: $valStr"
-                return
-            }
-
-            val timestamp = timeStr.toLongOrNull() ?: System.currentTimeMillis()
-            val mgdl = mmol * 18.0182
-
-            lastValue = "$mmol mmol/L (${mgdl.toInt()} mg/dL)"
-            lastStatus = "Sikeres lekérés (HTTP 200)"
-
-            updateNotification("Vércukor: $mmol mmol/L")
-
-            if (timestamp > lastTimestamp) {
-                sendToXdrip(mgdl, timestamp, trendCode)
-                lastTimestamp = timestamp
-            }
-        } catch (e: Exception) {
-            lastStatus = "JSON hiba: ${e.message}\nNyers: ${jsonStr.take(120)}"
-        }
-    }
-
-    private fun findGlucoseObject(node: Any?): JSONObject? {
-        when (node) {
-            is JSONObject -> {
-                if (node.has("deviceGlucose") && !node.isNull("deviceGlucose")) {
-                    val obj = node.optJSONObject("deviceGlucose")
-                    if (obj != null && (obj.has("v") || obj.has("rv"))) return obj
-                }
-                if ((node.has("v") || node.has("rv")) && node.has("t")) {
-                    return node
-                }
-                val keys = node.keys()
-                while (keys.hasNext()) {
-                    val found = findGlucoseObject(node.opt(keys.next()))
-                    if (found != null) return found
-                }
-            }
-            is JSONArray -> {
-                for (i in 0 until node.length()) {
-                    val found = findGlucoseObject(node.opt(i))
-                    if (found != null) return found
-                }
-            }
-        }
-        return null
-    }
-
-    private fun sendToXdrip(mgdl: Double, timestamp: Long, trendCode: Int) {
-        val slopeName = when (trendCode) {
-            0, 1 -> "Flat"
-            2 -> "FortyFiveUp"
-            3 -> "SingleUp"
-            4 -> "DoubleUp"
-            5 -> "FortyFiveDown"
-            6 -> "SingleDown"
-            7 -> "DoubleDown"
-            else -> "Flat"
-        }
-
-        val intent = Intent("com.eveningoutpost.dexdrip.BgEstimate").apply {
-            putExtra("com.eveningoutpost.dexdrip.Extras.BgEstimate", mgdl)
-            putExtra("com.eveningoutpost.dexdrip.Extras.Time", timestamp)
-            putExtra("com.eveningoutpost.dexdrip.Extras.BgSlope", 0.0)
-            putExtra("com.eveningoutpost.dexdrip.Extras.BgSlopeName", slopeName)
-            setPackage("com.eveningoutpost.dexdrip")
-        }
-        sendBroadcast(intent)
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "SibBridge Szinkronizálás",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(text: String): Notification {
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("SibBridge")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setOngoing(true)
-            .build()
-    }
-
-    private fun updateNotification(text: String) {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(1, buildNotification(text))
-    }
-
-    override fun onDestroy() {
-        scope.cancel()
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-}
+                if ((code == 401 || code == 60
