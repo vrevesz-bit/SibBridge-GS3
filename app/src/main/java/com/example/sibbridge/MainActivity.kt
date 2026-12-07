@@ -4,12 +4,16 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -30,16 +34,70 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
 
         requestNotificationPermission()
 
-        val emailInput = findViewById<EditText>(R.id.emailInput)
-        val passwordInput = findViewById<EditText>(R.id.passwordInput)
-        val startBtn = findViewById<Button>(R.id.startBtn)
-        val stopBtn = findViewById<Button>(R.id.stopBtn)
-        statusText = findViewById(R.id.statusText)
-        valueText = findViewById(R.id.valueText)
+        val rootScroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#1E1E1E"))
+        }
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (20 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val titleLabel = TextView(this).apply {
+            text = "Sibionics Follow (Companion) Bejelentkezés:"
+            setTextColor(Color.LTGRAY)
+            textSize = 18f
+        }
+
+        val emailInput = EditText(this).apply {
+            hint = "E-mail cím"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            textSize = 18f
+        }
+
+        val passwordInput = EditText(this).apply {
+            hint = "Jelszó vagy 64 karakteres SHA-256 hash"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            textSize = 18f
+        }
+
+        val startBtn = Button(this).apply {
+            text = "MENTÉS ÉS SZINKRONIZÁLÁS INDÍTÁSA"
+        }
+
+        val stopBtn = Button(this).apply {
+            text = "LEÁLLÍTÁS"
+        }
+
+        statusText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            val topPad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(0, topPad, 0, 8)
+        }
+
+        valueText = TextView(this).apply {
+            setTextColor(Color.parseColor("#80CBC4"))
+            textSize = 18f
+        }
+
+        layout.addView(titleLabel)
+        layout.addView(emailInput)
+        layout.addView(passwordInput)
+        layout.addView(startBtn)
+        layout.addView(stopBtn)
+        layout.addView(statusText)
+        layout.addView(valueText)
+        rootScroll.addView(layout)
+        setContentView(rootScroll)
 
         val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
         emailInput.setText(prefs.getString("user_email", ""))
