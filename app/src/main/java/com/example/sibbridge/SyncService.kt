@@ -29,6 +29,7 @@ class SyncService : Service() {
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var shouldStop = false
 
     override fun onCreate() {
         super.onCreate()
@@ -37,17 +38,23 @@ class SyncService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        shouldStop = false
+        scope.coroutineContext.cancelChildren()
         scope.launch {
-            while (isActive) {
+            while (isActive && !shouldStop) {
                 fetchGlucoseData()
+                if (shouldStop) break
                 delay(60_000L) // GS3 percenkénti frissítés
+            }
+            if (shouldStop) {
+                stopSelf()
             }
         }
         return START_STICKY
     }
 
-    private fun md5(input: String): String {
-        val bytes = MessageDigest.getInstance("MD5").digest(input.toByteArray(Charsets.UTF_8))
+    private fun sha256(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
@@ -57,16 +64,21 @@ class SyncService : Service() {
         val password = prefs.getString("user_password", "") ?: ""
 
         if (email.isEmpty() || password.isEmpty()) {
-            lastStatus = "Hiányzó e-mail vagy jelszó!"
+            lastStatus = "Hiányzó e-mail vagy jelszó! (Leállítva)"
+            shouldStop = true
             return false
         }
+
+        // Ha a felhasználó közvetlenül a PCAPdroidból kimásolt 64 karakteres SHA-256 hasht adta meg, azt használjuk
+        val isPreHashed = password.length == 64 && password.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val passwordHash = if (isPreHashed) password.lowercase() else sha256(password)
 
         try {
             val url = URL(LOGIN_URL)
             val payload = JSONObject().apply {
                 put("email", email)
                 put("loginType", 0)
-                put("password", md5(password))
+                put("password", passwordHash)
             }.toString()
 
             val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -106,9 +118,14 @@ class SyncService : Service() {
                         return true
                     }
                 }
-                lastStatus = "Belépési hiba: ${json.optString("msg", responseText.take(100))}"
+                // Belépési hiba esetén AZONNAL megáll, nem próbálkozik újra!
+                lastStatus = "Belépési hiba (1 próba után leállítva): ${json.optString("msg", responseText.take(100))}"
+                updateNotification("Belépési hiba – leállítva")
+                shouldStop = true
             } else {
-                lastStatus = "Login HTTP Hiba: $code"
+                lastStatus = "Login HTTP Hiba: $code (Leállítva)"
+                updateNotification("HTTP hiba – leállítva")
+                shouldStop = true
             }
         } catch (e: Exception) {
             lastStatus = "Login hálózati hiba: ${e.message}"
