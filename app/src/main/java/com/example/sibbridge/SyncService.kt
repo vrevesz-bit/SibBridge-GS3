@@ -15,7 +15,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
-import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URL
 import java.security.MessageDigest
@@ -29,9 +29,9 @@ class SyncService : Service() {
     companion object {
         var lastStatus: String = "Várakozás..."
         var lastValue: String = "Nincs adat"
-        private var lastTimestamp: Long = 0L
-        private var latestMgdl: Int = 0
-        private var latestDirection: String = "Flat"
+        @Volatile private var lastTimestamp: Long = 0L
+        @Volatile private var latestMgdl: Int = 0
+        @Volatile private var latestDirection: String = "Flat"
         private const val CHANNEL_ID = "SibBridgeChannel"
         private const val LOGIN_URL = "https://cgm.sibionics.io/center/app/companion/user/login"
         private const val DEFAULT_REGION = "https://cgm-ce.sisensing.com"
@@ -39,21 +39,21 @@ class SyncService : Service() {
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var shouldStop = false
+    @Volatile private var shouldStop = false
+    @Volatile private var serverRunning = false
     private var serverSocket: ServerSocket? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         startForeground(1, buildNotification("Várakozás..."))
-        startLocalNightscoutServer()
+        ensureServerStarted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         shouldStop = false
-        lastTimestamp = 0L
+        ensureServerStarted()
         scope.coroutineContext.cancelChildren()
-        startLocalNightscoutServer()
         scope.launch {
             while (isActive && !shouldStop) {
                 fetchGlucoseData()
@@ -61,31 +61,39 @@ class SyncService : Service() {
                 delay(60_000L)
             }
             if (shouldStop) {
+                stopServer()
                 stopSelf()
             }
         }
         return START_STICKY
     }
 
-    private fun startLocalNightscoutServer() {
-        if (serverSocket != null && !serverSocket!!.isClosed) return
-        scope.launch {
+    private fun ensureServerStarted() {
+        if (serverRunning && serverSocket != null && !serverSocket!!.isClosed) return
+        serverRunning = true
+        Thread {
             try {
-                serverSocket = ServerSocket(17580, 5, InetAddress.getByName("127.0.0.1"))
-                while (isActive && !shouldStop) {
-                    val client = serverSocket?.accept() ?: break
-                    launch {
+                try { serverSocket?.close() } catch (_: Exception) {}
+                val ss = ServerSocket()
+                ss.reuseAddress = true
+                ss.bind(InetSocketAddress(17580), 20)
+                serverSocket = ss
+
+                while (serverRunning && !shouldStop && !ss.isClosed) {
+                    val client = ss.accept()
+                    Thread {
                         try {
+                            client.soTimeout = 3000
                             val reader = BufferedReader(InputStreamReader(client.getInputStream()))
                             val requestLine = reader.readLine() ?: ""
-                            while (true) {
+                            while (reader.ready()) {
                                 val line = reader.readLine()
                                 if (line.isNullOrEmpty()) break
                             }
 
                             val jsonBody = buildNightscoutJson(requestLine)
                             val bodyBytes = jsonBody.toByteArray(Charsets.UTF_8)
-                            val header = "HTTP/1.1 200 OK\r\n" +
+                            val header = "HTTP/1.0 200 OK\r\n" +
                                     "Content-Type: application/json; charset=utf-8\r\n" +
                                     "Content-Length: ${bodyBytes.size}\r\n" +
                                     "Connection: close\r\n\r\n"
@@ -98,11 +106,19 @@ class SyncService : Service() {
                         } catch (_: Exception) {
                             try { client.close() } catch (_: Exception) {}
                         }
-                    }
+                    }.start()
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                serverRunning = false
+                lastStatus = "Szerver port hiba: ${e.message}"
             }
-        }
+        }.start()
+    }
+
+    private fun stopServer() {
+        serverRunning = false
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
     }
 
     private fun buildNightscoutJson(requestLine: String): String {
@@ -373,7 +389,7 @@ class SyncService : Service() {
     }
 
     override fun onDestroy() {
-        try { serverSocket?.close() } catch (_: Exception) {}
+        stopServer()
         scope.cancel()
         super.onDestroy()
     }
