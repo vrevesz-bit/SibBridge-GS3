@@ -6,10 +6,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.text.InputType
+import android.os.Handler
+import android.os.Looper
 import android.widget.Button
 import android.widget.EditText
-import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -17,13 +17,80 @@ import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var emailInput: EditText
-    private lateinit var passwordInput: EditText
-    private lateinit var logText: TextView
+    private lateinit var statusText: TextView
+    private lateinit var valueText: TextView
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    private val refreshRunnable = object : Runnable {
+        override fun run() {
+            updateUI()
+            uiHandler.postDelayed(this, 1000L) // Másodpercenkénti élő frissítés
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
 
+        requestNotificationPermission()
+
+        val emailInput = findViewById<EditText>(R.id.emailInput)
+        val passwordInput = findViewById<EditText>(R.id.passwordInput)
+        val startBtn = findViewById<Button>(R.id.startBtn)
+        val stopBtn = findViewById<Button>(R.id.stopBtn)
+        statusText = findViewById(R.id.statusText)
+        valueText = findViewById(R.id.valueText)
+
+        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
+        emailInput.setText(prefs.getString("user_email", ""))
+        passwordInput.setText(prefs.getString("user_password", ""))
+
+        startBtn.setOnClickListener {
+            val email = emailInput.text.toString().trim()
+            val password = passwordInput.text.toString().trim()
+
+            prefs.edit()
+                .putString("user_email", email)
+                .putString("user_password", password)
+                .remove("auth_token")
+                .apply()
+
+            SyncService.lastStatus = "Bejelentkezés folyamatban..."
+            updateUI()
+
+            val serviceIntent = Intent(this, SyncService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        }
+
+        stopBtn.setOnClickListener {
+            stopService(Intent(this, SyncService::class.java))
+            SyncService.lastStatus = "Szolgáltatás leállítva."
+            updateUI()
+        }
+
+        updateUI()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        uiHandler.post(refreshRunnable)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        uiHandler.removeCallbacks(refreshRunnable)
+    }
+
+    private fun updateUI() {
+        statusText.text = "Állapot: ${SyncService.lastStatus}"
+        valueText.text = "Utolsó érték: ${SyncService.lastValue}"
+    }
+
+    private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -35,87 +102,5 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
-
-        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
-        val savedEmail = prefs.getString("user_email", "") ?: ""
-        val savedPass = prefs.getString("user_password", "") ?: ""
-
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
-        }
-
-        val title = TextView(this).apply {
-            text = "Sibionics Follow (Companion) Bejelentkezés:"
-            textSize = 16f
-            setPadding(0, 0, 0, 16)
-        }
-
-        emailInput = EditText(this).apply {
-            setText(savedEmail)
-            hint = "Follow E-mail cím"
-            inputType = InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-        }
-
-        passwordInput = EditText(this).apply {
-            setText(savedPass)
-            hint = "Follow Jelszó"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-
-        val startBtn = Button(this).apply {
-            text = "Mentés és Szinkronizálás Indítása"
-            setOnClickListener {
-                val email = emailInput.text.toString().trim()
-                val pass = passwordInput.text.toString().trim()
-
-                // Új adatok mentésekor töröljük a régi tokent, hogy frissen jelentkezzen be
-                prefs.edit()
-                    .putString("user_email", email)
-                    .putString("user_password", pass)
-                    .remove("auth_token")
-                    .apply()
-
-                val serviceIntent = Intent(this@MainActivity, SyncService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
-                SyncService.lastStatus = "Bejelentkezés folyamatban..."
-                updateLog()
-            }
-        }
-
-        val stopBtn = Button(this).apply {
-            text = "Leállítás"
-            setOnClickListener {
-                stopService(Intent(this@MainActivity, SyncService::class.java))
-                SyncService.lastStatus = "Szolgáltatás leállítva"
-                updateLog()
-            }
-        }
-
-        logText = TextView(this).apply {
-            textSize = 15f
-            setPadding(0, 36, 0, 0)
-        }
-
-        layout.addView(title)
-        layout.addView(emailInput)
-        layout.addView(passwordInput)
-        layout.addView(startBtn)
-        layout.addView(stopBtn)
-        layout.addView(logText)
-        setContentView(layout)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        updateLog()
-    }
-
-    private fun updateLog() {
-        logText.text = "Állapot: ${SyncService.lastStatus}\nUtolsó érték: ${SyncService.lastValue}"
     }
 }
