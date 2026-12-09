@@ -9,146 +9,35 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusText: TextView
-    private lateinit var valueText: TextView
-    private val uiHandler = Handler(Looper.getMainLooper())
+    private lateinit var tvGlucoseValue: TextView
+    private lateinit var tvTrendArrow: TextView
+    private lateinit var tvMgdlValue: TextView
+    private lateinit var tvLastUpdate: TextView
+    private lateinit var tvStatus: TextView
+    private lateinit var tvEventLog: TextView
 
-    private val refreshRunnable = object : Runnable {
+    private val handler = Handler(Looper.getMainLooper())
+    private val updateRunnable = object : Runnable {
         override fun run() {
-            updateUI()
-            uiHandler.postDelayed(this, 1000L) // Másodpercenkénti élő frissítés
+            refreshUi()
+            handler.postDelayed(this, 1000)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
 
-        requestNotificationPermission()
-
-        val rootScroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#1E1E1E"))
-        }
-
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val pad = (20 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad, pad, pad)
-        }
-
-        val titleLabel = TextView(this).apply {
-            text = "Sibionics Follow (Companion) Bejelentkezés:"
-            setTextColor(Color.LTGRAY)
-            textSize = 18f
-        }
-
-        val emailInput = EditText(this).apply {
-            hint = "E-mail cím"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            inputType = InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-            textSize = 18f
-        }
-
-        val passwordInput = EditText(this).apply {
-            hint = "Jelszó vagy 64 karakteres SHA-256 hash"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            textSize = 18f
-        }
-
-        val startBtn = Button(this).apply {
-            text = "MENTÉS ÉS SZINKRONIZÁLÁS INDÍTÁSA"
-        }
-
-        val stopBtn = Button(this).apply {
-            text = "LEÁLLÍTÁS"
-        }
-
-        statusText = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            val topPad = (16 * resources.displayMetrics.density).toInt()
-            setPadding(0, topPad, 0, 8)
-        }
-
-        valueText = TextView(this).apply {
-            setTextColor(Color.parseColor("#80CBC4"))
-            textSize = 18f
-        }
-
-        layout.addView(titleLabel)
-        layout.addView(emailInput)
-        layout.addView(passwordInput)
-        layout.addView(startBtn)
-        layout.addView(stopBtn)
-        layout.addView(statusText)
-        layout.addView(valueText)
-        rootScroll.addView(layout)
-        setContentView(rootScroll)
-
-        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
-        emailInput.setText(prefs.getString("user_email", ""))
-        passwordInput.setText(prefs.getString("user_password", ""))
-
-        startBtn.setOnClickListener {
-            val email = emailInput.text.toString().trim()
-            val password = passwordInput.text.toString().trim()
-
-            prefs.edit()
-                .putString("user_email", email)
-                .putString("user_password", password)
-                .remove("auth_token")
-                .apply()
-
-            SyncService.lastStatus = "Bejelentkezés folyamatban..."
-            updateUI()
-
-            val serviceIntent = Intent(this, SyncService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(serviceIntent)
-            } else {
-                startService(serviceIntent)
-            }
-        }
-
-        stopBtn.setOnClickListener {
-            stopService(Intent(this, SyncService::class.java))
-            SyncService.lastStatus = "Szolgáltatás leállítva."
-            updateUI()
-        }
-
-        updateUI()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        uiHandler.post(refreshRunnable)
-    }
-
-    override fun onPause() {
-        super.onPause()
-        uiHandler.removeCallbacks(refreshRunnable)
-    }
-
-    private fun updateUI() {
-        statusText.text = "Állapot: ${SyncService.lastStatus}"
-        valueText.text = "Utolsó érték: ${SyncService.lastValue}"
-    }
-
-    private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -156,9 +45,88 @@ class MainActivity : AppCompatActivity() {
                 ActivityCompat.requestPermissions(
                     this,
                     arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                    101
+                    100
                 )
             }
         }
+
+        val etEmail = findViewById<EditText>(R.id.etEmail)
+        val etPassword = findViewById<EditText>(R.id.etPassword)
+        val btnStart = findViewById<Button>(R.id.btnStart)
+        val btnStop = findViewById<Button>(R.id.btnStop)
+
+        tvGlucoseValue = findViewById(R.id.tvGlucoseValue)
+        tvTrendArrow = findViewById(R.id.tvTrendArrow)
+        tvMgdlValue = findViewById(R.id.tvMgdlValue)
+        tvLastUpdate = findViewById(R.id.tvLastUpdate)
+        tvStatus = findViewById(R.id.tvStatus)
+        tvEventLog = findViewById(R.id.tvEventLog)
+
+        val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
+        etEmail.setText(prefs.getString("user_email", ""))
+        etPassword.setText(prefs.getString("user_password", ""))
+
+        btnStart.setOnClickListener {
+            val email = etEmail.text.toString().trim()
+            val password = etPassword.text.toString().trim()
+
+            if (email.isEmpty() || password.isEmpty()) {
+                Toast.makeText(this, "Add meg az e-mail címet és a jelszót!", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            prefs.edit()
+                .putString("user_email", email)
+                .putString("user_password", password)
+                .remove("auth_token")
+                .apply()
+
+            SyncService.addLog("Kézi indítás a felhasználói felületről")
+            val intent = Intent(this, SyncService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+            Toast.makeText(this, "Szinkronizálás elindítva", Toast.LENGTH_SHORT).show()
+            refreshUi()
+        }
+
+        btnStop.setOnClickListener {
+            SyncService.addLog("Kézi leállítás a felhasználói felületről")
+            stopService(Intent(this, SyncService::class.java))
+            SyncService.lastStatus = "Szolgáltatás leállítva"
+            SyncService.isConnectedOk = false
+            refreshUi()
+        }
+    }
+
+    private fun refreshUi() {
+        tvGlucoseValue.text = SyncService.lastMmolText
+        tvTrendArrow.text = SyncService.lastTrendArrow
+        tvMgdlValue.text = SyncService.lastMgdlText
+        tvLastUpdate.text = SyncService.lastUpdateTime
+        tvStatus.text = "Állapot: ${SyncService.lastStatus}"
+        tvEventLog.text = SyncService.eventLogText
+
+        if (SyncService.isConnectedOk) {
+            tvGlucoseValue.setTextColor(Color.parseColor("#2DD4BF"))
+            tvTrendArrow.setTextColor(Color.parseColor("#2DD4BF"))
+            tvStatus.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            tvGlucoseValue.setTextColor(Color.parseColor("#94A3B8"))
+            tvTrendArrow.setTextColor(Color.parseColor("#94A3B8"))
+            tvStatus.setTextColor(Color.parseColor("#F87171"))
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.post(updateRunnable)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(updateRunnable)
     }
 }
