@@ -34,9 +34,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resId(name: String, defType: String): Int {
+        return resources.getIdentifier(name, defType, packageName)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
+        setContentView(resId("activity_main", "layout"))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -50,17 +54,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val etEmail = findViewById<EditText>(R.id.etEmail)
-        val etPassword = findViewById<EditText>(R.id.etPassword)
-        val btnStart = findViewById<Button>(R.id.btnStart)
-        val btnStop = findViewById<Button>(R.id.btnStop)
+        val etEmail = findViewById<EditText>(resId("etEmail", "id"))
+        val etPassword = findViewById<EditText>(resId("etPassword", "id"))
+        val btnStart = findViewById<Button>(resId("btnStart", "id"))
+        val btnStop = findViewById<Button>(resId("btnStop", "id"))
 
-        tvGlucoseValue = findViewById(R.id.tvGlucoseValue)
-        tvTrendArrow = findViewById(R.id.tvTrendArrow)
-        tvMgdlValue = findViewById(R.id.tvMgdlValue)
-        tvLastUpdate = findViewById(R.id.tvLastUpdate)
-        tvStatus = findViewById(R.id.tvStatus)
-        tvEventLog = findViewById(R.id.tvEventLog)
+        tvGlucoseValue = findViewById(resId("tvGlucoseValue", "id"))
+        tvTrendArrow = findViewById(resId("tvTrendArrow", "id"))
+        tvMgdlValue = findViewById(resId("tvMgdlValue", "id"))
+        tvLastUpdate = findViewById(resId("tvLastUpdate", "id"))
+        tvStatus = findViewById(resId("tvStatus", "id"))
+        tvEventLog = findViewById(resId("tvEventLog", "id"))
 
         val prefs = getSharedPreferences("SibPrefs", Context.MODE_PRIVATE)
         etEmail.setText(prefs.getString("user_email", ""))
