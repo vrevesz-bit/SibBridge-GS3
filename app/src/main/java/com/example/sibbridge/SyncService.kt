@@ -23,15 +23,37 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.roundToInt
 
 class SyncService : Service() {
 
     companion object {
-        var lastStatus: String = "Várakozás..."
-        var lastValue: String = "Nincs adat"
+        @Volatile var isRunning: Boolean = false
+        @Volatile var lastStatus: String = "Várakozás az indításra..."
+        @Volatile var lastMmolText: String = "--.-"
+        @Volatile var lastMgdlText: String = "--- mg/dL"
+        @Volatile var lastTrendArrow: String = "→"
+        @Volatile var lastUpdateTime: String = "Még nincs adat"
+        @Volatile var isConnectedOk: Boolean = false
+
+        private val logLines = ArrayDeque<String>()
+        @Volatile var eventLogText: String = "Még nincs naplózott esemény."
+
+        fun addLog(message: String) {
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+            synchronized(logLines) {
+                logLines.addFirst("[$ts] $message")
+                while (logLines.size > 20) {
+                    logLines.removeLast()
+                }
+                eventLogText = logLines.joinToString("\n")
+            }
+        }
+
         @Volatile private var lastTimestamp: Long = 0L
         @Volatile private var latestMgdl: Int = 0
         @Volatile private var latestDirection: String = "Flat"
+
         private const val CHANNEL_ID = "SibBridgeChannel"
         private const val LOGIN_URL = "https://cgm.sibionics.io/center/app/companion/user/login"
         private const val DEFAULT_REGION = "https://cgm-ce.sisensing.com"
@@ -45,13 +67,16 @@ class SyncService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         createNotificationChannel()
         startForeground(1, buildNotification("Várakozás..."))
+        addLog("Háttérszolgáltatás elindult")
         ensureServerStarted()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         shouldStop = false
+        isRunning = true
         ensureServerStarted()
         scope.coroutineContext.cancelChildren()
         scope.launch {
@@ -61,6 +86,8 @@ class SyncService : Service() {
                 delay(60_000L)
             }
             if (shouldStop) {
+                isRunning = false
+                isConnectedOk = false
                 stopServer()
                 stopSelf()
             }
@@ -78,6 +105,7 @@ class SyncService : Service() {
                 ss.reuseAddress = true
                 ss.bind(InetSocketAddress(17580), 20)
                 serverSocket = ss
+                addLog("Helyi Nightscout szerver figyel a 17580-as porton")
 
                 while (serverRunning && !shouldStop && !ss.isClosed) {
                     val client = ss.accept()
@@ -111,6 +139,8 @@ class SyncService : Service() {
             } catch (e: Exception) {
                 serverRunning = false
                 lastStatus = "Szerver port hiba: ${e.message}"
+                addLog("HIBA a 17580-as porton: ${e.message}")
+                isConnectedOk = false
             }
         }.start()
     }
@@ -119,6 +149,7 @@ class SyncService : Service() {
         serverRunning = false
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        addLog("Helyi Nightscout szerver leállítva")
     }
 
     private fun buildNightscoutJson(requestLine: String): String {
@@ -126,7 +157,7 @@ class SyncService : Service() {
             return JSONObject().apply {
                 put("status", "ok")
                 put("name", "SibBridge")
-                put("version", "1.0.0")
+                put("version", "1.1.0")
                 put("apiEnabled", true)
             }.toString()
         }
@@ -161,7 +192,9 @@ class SyncService : Service() {
         val password = prefs.getString("user_password", "") ?: ""
 
         if (email.isEmpty() || password.isEmpty()) {
-            lastStatus = "Hiányzó e-mail vagy jelszó! (Leállítva)"
+            lastStatus = "Hiányzó e-mail vagy jelszó!"
+            addLog("HIBA: Hiányzó e-mail vagy jelszó")
+            isConnectedOk = false
             shouldStop = true
             return false
         }
@@ -170,6 +203,7 @@ class SyncService : Service() {
         val passwordHash = if (isPreHashed) password.lowercase() else sha256(password)
 
         try {
+            addLog("Bejelentkezés a Sibionics szerverre...")
             val url = URL(LOGIN_URL)
             val payload = JSONObject().apply {
                 put("email", email)
@@ -210,20 +244,26 @@ class SyncService : Service() {
                             .putString("auth_token", token)
                             .putString("region_domain", region)
                             .apply()
-                        lastStatus = "Sikeres bejelentkezés!"
+                        lastStatus = "Sikeres bejelentkezés"
+                        addLog("Sikeres bejelentkezés (új token mentve)")
                         return true
                     }
                 }
-                lastStatus = "Belépési hiba: ${json.optString("msg", responseText.take(100))}"
-                updateNotification("Belépési hiba")
-                shouldStop = true
+                val msg = json.optString("msg", responseText.take(60))
+                lastStatus = "Újrapróbálás (Belépés): $msg"
+                addLog("Belépési elutasítás: $msg (újrapróbálás 60 mp múlva)")
+                isConnectedOk = false
+                updateNotification("Újracsatlakozás...")
             } else {
-                lastStatus = "Login HTTP Hiba: $code (Leállítva)"
-                updateNotification("HTTP hiba")
-                shouldStop = true
+                lastStatus = "Újrapróbálás (Login HTTP $code)..."
+                addLog("Login szerver HTTP $code hiba (újrapróbálás 60 mp múlva)")
+                isConnectedOk = false
+                updateNotification("Szerver várakozás (HTTP $code)...")
             }
         } catch (e: Exception) {
-            lastStatus = "Login hálózati hiba: ${e.message}"
+            lastStatus = "Hálózati hiba (újrapróbálás): ${e.message}"
+            addLog("Login hálózati hiba: ${e.message}")
+            isConnectedOk = false
         }
         return false
     }
@@ -262,6 +302,7 @@ class SyncService : Service() {
                 val apiCode = root.optInt("code", 200)
 
                 if ((apiCode == 602 || apiCode == 401) && !isRetry) {
+                    addLog("Token lejárt (API $apiCode), új belépés indítása...")
                     prefs.edit().remove("auth_token").apply()
                     if (loginAndGetToken()) {
                         fetchGlucoseData(isRetry = true)
@@ -273,16 +314,21 @@ class SyncService : Service() {
             } else {
                 conn.disconnect()
                 if ((code == 401 || code == 602) && !isRetry) {
+                    addLog("Token elutasítva (HTTP $code), új belépés indítása...")
                     prefs.edit().remove("auth_token").apply()
                     if (loginAndGetToken()) {
                         fetchGlucoseData(isRetry = true)
                     }
                 } else {
-                    lastStatus = "HTTP Hiba: $code"
+                    lastStatus = "HTTP Hiba: $code (újrapróbálás...)"
+                    addLog("Adatlekérés HTTP $code hiba")
+                    isConnectedOk = false
                 }
             }
         } catch (e: Exception) {
             lastStatus = "Hálózati hiba: ${e.message}"
+            addLog("Adatlekérés hálózati hiba: ${e.message}")
+            isConnectedOk = false
         }
     }
 
@@ -292,8 +338,9 @@ class SyncService : Service() {
             val glucoseObj = findGlucoseObject(root)
 
             if (glucoseObj == null) {
-                val preview = jsonStr.take(180)
-                lastStatus = "Nem található szenzoradat. Válasz: $preview"
+                lastStatus = "Nincs elérhető szenzoradat"
+                addLog("Figyelmeztetés: Üres szenzoradat érkezett")
+                isConnectedOk = false
                 return
             }
 
@@ -303,14 +350,15 @@ class SyncService : Service() {
 
             val mmol = valStr.toDoubleOrNull()
             if (mmol == null) {
-                lastStatus = "Hibás érték formátum: $valStr"
+                lastStatus = "Hibás érték: $valStr"
+                addLog("HIBA: Érvénytelen érték ($valStr)")
+                isConnectedOk = false
                 return
             }
 
             val timestamp = timeStr.toLongOrNull() ?: System.currentTimeMillis()
-            val mgdl = mmol * 18.0182
+            latestMgdl = (mmol * 18.0182).roundToInt()
 
-            latestMgdl = mgdl.toInt()
             latestDirection = when (trendCode) {
                 0, 1 -> "Flat"
                 2 -> "FortyFiveUp"
@@ -322,16 +370,41 @@ class SyncService : Service() {
                 else -> "Flat"
             }
 
-            lastValue = "$mmol mmol/L (${latestMgdl} mg/dL)"
-            lastStatus = "Sikeres lekérés (HTTP 200)"
+            lastTrendArrow = when (trendCode) {
+                0, 1 -> "→"
+                2 -> "↗"
+                3 -> "↑"
+                4 -> "⇈"
+                5 -> "↘"
+                6 -> "↓"
+                7 -> "⇊"
+                else -> "→"
+            }
 
-            updateNotification("$mmol mmol/L")
+            val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+            val sensorTimeStr = timeFormat.format(Date(timestamp))
+            val pollTimeStr = timeFormat.format(Date(System.currentTimeMillis()))
+
+            val wasDisconnected = !isConnectedOk
+            lastMmolText = String.format(Locale.US, "%.1f", mmol)
+            lastMgdlText = "$latestMgdl mg/dL"
+            lastUpdateTime = "Szenzor: $sensorTimeStr  •  Lekérve: $pollTimeStr"
+            lastStatus = "Aktív kapcsolat (HTTP 200)"
+            isConnectedOk = true
+
+            if (wasDisconnected || timestamp > lastTimestamp) {
+                addLog("Új mérés: $lastMmolText mmol/L $lastTrendArrow (szenzor: $sensorTimeStr)")
+            }
+
+            updateNotification("$lastMmolText mmol/L $lastTrendArrow ($sensorTimeStr)")
 
             if (timestamp > lastTimestamp) {
                 lastTimestamp = timestamp
             }
         } catch (e: Exception) {
             lastStatus = "JSON hiba: ${e.message}"
+            addLog("JSON feldolgozási hiba: ${e.message}")
+            isConnectedOk = false
         }
     }
 
@@ -376,7 +449,7 @@ class SyncService : Service() {
     private fun buildNotification(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(text)
-            .setContentText(text)
+            .setContentText("Helyi Nightscout szerver: 127.0.0.1:17580")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .setOnlyAlertOnce(false)
@@ -389,6 +462,10 @@ class SyncService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
+        isConnectedOk = false
+        lastStatus = "Szolgáltatás leállítva"
+        addLog("Háttérszolgáltatás leállítva")
         stopServer()
         scope.cancel()
         super.onDestroy()
