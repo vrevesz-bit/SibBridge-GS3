@@ -36,15 +36,15 @@ class SyncService : Service() {
         @Volatile var lastUpdateTime: String = "Még nincs adat"
         @Volatile var isConnectedOk: Boolean = false
 
-        private val logLines = ArrayDeque<String>()
+        private val logLines = mutableListOf<String>()
         @Volatile var eventLogText: String = "Még nincs naplózott esemény."
 
         fun addLog(message: String) {
             val ts = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             synchronized(logLines) {
-                logLines.addFirst("[$ts] $message")
+                logLines.add(0, "[$ts] $message")
                 while (logLines.size > 20) {
-                    logLines.removeLast()
+                    logLines.removeAt(logLines.lastIndex)
                 }
                 eventLogText = logLines.joinToString("\n")
             }
