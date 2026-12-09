@@ -17,7 +17,6 @@ class BootReceiver : BroadcastReceiver() {
             val password = prefs.getString("user_password", "") ?: ""
 
             if (email.isNotEmpty() && password.isNotEmpty()) {
-                SyncService.addLog("Automatikus indítás rendszeresemény miatt ($action)")
                 val serviceIntent = Intent(context, SyncService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(serviceIntent)
