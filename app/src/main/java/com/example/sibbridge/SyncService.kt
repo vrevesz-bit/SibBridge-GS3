@@ -1,13 +1,17 @@
 package com.example.sibbridge
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -23,6 +27,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 class SyncService : Service() {
@@ -54,23 +59,27 @@ class SyncService : Service() {
         @Volatile private var latestMgdl: Int = 0
         @Volatile private var latestDirection: String = "Flat"
 
+        private val serverStarted = AtomicBoolean(false)
+        private var serverSocket: ServerSocket? = null
+
+        private const val LOCAL_PORT = 17585
         private const val CHANNEL_ID = "SibBridgeChannel"
+        private const val ACTION_POLL_ALARM = "com.example.sibbridge.ACTION_POLL_ALARM"
         private const val LOGIN_URL = "https://cgm.sibionics.io/center/app/companion/user/login"
         private const val DEFAULT_REGION = "https://cgm-ce.sisensing.com"
         private const val COMPANION_AGENT = "COMPANION&01.00.03.00&android&android 17&samsung SM-S938B"
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val serverLock = Any()
     @Volatile private var shouldStop = false
-    @Volatile private var serverRunning = false
-    private var serverSocket: ServerSocket? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         isRunning = true
         createNotificationChannel()
         startForeground(1, buildNotification("Várakozás..."))
+        acquireWakeLock()
         addLog("Háttérszolgáltatás elindult")
         ensureServerStarted()
     }
@@ -78,15 +87,15 @@ class SyncService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         shouldStop = false
         isRunning = true
+        acquireWakeLock()
         ensureServerStarted()
-        scope.coroutineContext.cancelChildren()
+
         scope.launch {
-            while (isActive && !shouldStop) {
-                fetchGlucoseData()
-                if (shouldStop) break
-                delay(60_000L)
-            }
-            if (shouldStop) {
+            fetchGlucoseData()
+            if (!shouldStop) {
+                scheduleNextAlarm()
+            } else {
+                cancelNextAlarm()
                 isRunning = false
                 isConnectedOk = false
                 stopServer()
@@ -96,22 +105,67 @@ class SyncService : Service() {
         return START_STICKY
     }
 
-    private fun ensureServerStarted() {
-        synchronized(serverLock) {
-            if (serverRunning && serverSocket != null && !serverSocket!!.isClosed) return
-            serverRunning = true
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SibBridge::SyncWakeLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(10 * 60 * 1000L)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun scheduleNextAlarm() {
+        try {
+            val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(this, SyncService::class.java).apply {
+                action = ACTION_POLL_ALARM
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+            val pendingIntent = PendingIntent.getService(this, 1001, intent, flags)
+            val triggerAt = SystemClock.elapsedRealtime() + 60_000L
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent)
+            } else {
+                alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pendingIntent)
+            }
+        } catch (e: Exception) {
+            addLog("Időzítő figyelmeztetés: ${e.message}")
         }
+    }
+
+    private fun cancelNextAlarm() {
+        try {
+            val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val intent = Intent(this, SyncService::class.java).apply {
+                action = ACTION_POLL_ALARM
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+            val pendingIntent = PendingIntent.getService(this, 1001, intent, flags)
+            alarmManager.cancel(pendingIntent)
+        } catch (_: Exception) {}
+    }
+
+    private fun ensureServerStarted() {
+        if (serverSocket != null && !serverSocket!!.isClosed) return
+        if (!serverStarted.compareAndSet(false, true)) return
+
         Thread {
             try {
-                try { serverSocket?.close() } catch (_: Exception) {}
-                Thread.sleep(250)
                 val ss = ServerSocket()
                 ss.reuseAddress = true
-                ss.bind(InetSocketAddress("127.0.0.1", 17580), 20)
+                ss.bind(InetSocketAddress("127.0.0.1", LOCAL_PORT), 20)
                 serverSocket = ss
-                addLog("Helyi Nightscout szerver figyel a 17580-as porton")
+                addLog("Helyi Nightscout szerver figyel a $LOCAL_PORT-ös porton")
 
-                while (serverRunning && !shouldStop && !ss.isClosed) {
+                while (!shouldStop && !ss.isClosed) {
                     val client = ss.accept()
                     Thread {
                         try {
@@ -141,20 +195,16 @@ class SyncService : Service() {
                     }.start()
                 }
             } catch (e: Exception) {
-                synchronized(serverLock) {
-                    serverRunning = false
-                }
+                serverStarted.set(false)
                 lastStatus = "Szerver port hiba: ${e.message}"
-                addLog("HIBA a 17580-as porton: ${e.message}")
+                addLog("HIBA a $LOCAL_PORT-ös porton: ${e.message}")
                 isConnectedOk = false
             }
         }.start()
     }
 
     private fun stopServer() {
-        synchronized(serverLock) {
-            serverRunning = false
-        }
+        serverStarted.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
         addLog("Helyi Nightscout szerver leállítva")
@@ -165,7 +215,7 @@ class SyncService : Service() {
             return JSONObject().apply {
                 put("status", "ok")
                 put("name", "SibBridge")
-                put("version", "1.1.1")
+                put("version", "1.1.3")
                 put("apiEnabled", true)
             }.toString()
         }
@@ -457,7 +507,7 @@ class SyncService : Service() {
     private fun buildNotification(text: String): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(text)
-            .setContentText("Helyi Nightscout szerver: 127.0.0.1:17580")
+            .setContentText("Helyi Nightscout szerver: 127.0.0.1:$LOCAL_PORT")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
             .setOnlyAlertOnce(false)
@@ -474,6 +524,8 @@ class SyncService : Service() {
         isConnectedOk = false
         lastStatus = "Szolgáltatás leállítva"
         addLog("Háttérszolgáltatás leállítva")
+        cancelNextAlarm()
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
         stopServer()
         scope.cancel()
         super.onDestroy()
