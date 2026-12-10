@@ -1,6 +1,6 @@
 # SibBridge GS3 — Sibionics GS3 → xDrip+ híd
 
-Könnyűsúlyú Android háttérszolgáltatás, amely a **Sibionics GS3** CGM szenzor élő vércukoradatait a Sibionics Follow (Companion) rendszerén keresztül lekérdezi, majd egy helyi Nightscout-kompatibilis szerveren (`http://127.0.0.1:17580`) keresztül továbbítja az **xDrip+** alkalmazásba.
+Könnyűsúlyú Android háttérszolgáltatás, amely a **Sibionics GS3** CGM szenzor élő vércukoradatait a Sibionics Follow (Companion) rendszerén keresztül lekérdezi, majd egy helyi Nightscout-kompatibilis szerveren (`http://127.0.0.1:17585`) keresztül továbbítja az **xDrip+** alkalmazásba.
 
 ---
 
