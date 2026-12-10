@@ -61,6 +61,7 @@ class SyncService : Service() {
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val serverLock = Any()
     @Volatile private var shouldStop = false
     @Volatile private var serverRunning = false
     private var serverSocket: ServerSocket? = null
@@ -96,14 +97,17 @@ class SyncService : Service() {
     }
 
     private fun ensureServerStarted() {
-        if (serverRunning && serverSocket != null && !serverSocket!!.isClosed) return
-        serverRunning = true
+        synchronized(serverLock) {
+            if (serverRunning && serverSocket != null && !serverSocket!!.isClosed) return
+            serverRunning = true
+        }
         Thread {
             try {
                 try { serverSocket?.close() } catch (_: Exception) {}
+                Thread.sleep(250)
                 val ss = ServerSocket()
                 ss.reuseAddress = true
-                ss.bind(InetSocketAddress(17580), 20)
+                ss.bind(InetSocketAddress("127.0.0.1", 17580), 20)
                 serverSocket = ss
                 addLog("Helyi Nightscout szerver figyel a 17580-as porton")
 
@@ -137,7 +141,9 @@ class SyncService : Service() {
                     }.start()
                 }
             } catch (e: Exception) {
-                serverRunning = false
+                synchronized(serverLock) {
+                    serverRunning = false
+                }
                 lastStatus = "Szerver port hiba: ${e.message}"
                 addLog("HIBA a 17580-as porton: ${e.message}")
                 isConnectedOk = false
@@ -146,7 +152,9 @@ class SyncService : Service() {
     }
 
     private fun stopServer() {
-        serverRunning = false
+        synchronized(serverLock) {
+            serverRunning = false
+        }
         try { serverSocket?.close() } catch (_: Exception) {}
         serverSocket = null
         addLog("Helyi Nightscout szerver leállítva")
@@ -157,7 +165,7 @@ class SyncService : Service() {
             return JSONObject().apply {
                 put("status", "ok")
                 put("name", "SibBridge")
-                put("version", "1.1.0")
+                put("version", "1.1.1")
                 put("apiEnabled", true)
             }.toString()
         }
